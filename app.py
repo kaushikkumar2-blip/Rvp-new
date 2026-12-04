@@ -543,6 +543,17 @@ def parse_aggregated_csv(content: bytes) -> pd.DataFrame:
         MonthStart=day.dt.to_period("M").dt.start_time.dt.date,
         seller_type=df["seller_type"].astype(str),
     )
+    # Attempted = total - not attempted - cancelled (after D2) - cancelled_d2
+    # (export has no attempt_* columns).
+    if "attempted" not in df.columns and "not_attempted" in df.columns:
+        excluded = df["not_attempted"]
+        for c in ("cancelled", "cancelled_d2"):
+            if c in df.columns:
+                excluded = excluded + df[c]
+        df["attempted"] = (df["total_shipments"] - excluded).clip(lower=0)
+        df["attempted_pct"] = (
+            df["attempted"] / df["total_shipments"].replace(0, pd.NA) * 100
+        ).astype(float).round(2).fillna(0.0)
     return df
 
 
@@ -564,7 +575,7 @@ def _is_pickup_sum_col(name: str, df: pd.DataFrame) -> bool:
 def _is_attempt_sum_col(name: str, df: pd.DataFrame) -> bool:
     if name.endswith("_pct"):
         return False
-    if name.startswith("attempt_"):
+    if name.startswith("attempt_") or name == "attempted":
         return True
     if name.startswith("cancelled"):
         return "attempt_cancelled" not in df.columns or name != "cancelled"
@@ -1795,11 +1806,12 @@ _PICKUP_PCT_METRIC_CANDIDATES = [
     ("Cancelled D2 %", ("cancelled_d2_pct", "cancelled_d2")),  # legacy column name
 ]
 _ATTEMPT_PCT_METRIC_CANDIDATES = [
+    ("Attempted %", ("attempted_pct", "attempted")),
     ("Attempt D0 %", ("attempt_d0_pct", "attempt_d0")),
     ("Attempt D1 cum %", ("attempt_d1_cum_pct", "attempt_d1_cum")),
     ("Attempt D2 cum %", ("attempt_d2_cum_pct", "attempt_d2_cum")),
     ("Attempt QC Failed %", ("attempt_qc_failed_pct", "attempt_qc_failed")),
-    ("Attempt Not Attempted %", ("attempt_not_attempted_pct", "attempt_not_attempted")),
+    ("Attempt Not Attempted %", ("attempt_not_attempted_pct", "attempt_not_attempted", "not_attempted_pct", "not_attempted")),
     ("Cancelled After D2 %", ("attempt_cancelled_pct", "attempt_cancelled", "cancelled_pct", "cancelled_after_d2")),
     ("Cancelled D2 cum %", ("cancelled_d2_cum_pct", "cancelled_d2_cum")),
     ("Cancelled D2 %", ("cancelled_d2_pct", "cancelled_d2")),  # legacy column name
@@ -1834,7 +1846,7 @@ def _kpi_metric_labels(pct_specs: list[tuple[str, str]]) -> list[str]:
     """Keep Conversion + Cancelled visible even when other outcome buckets exist."""
     labels = [label for label, _ in pct_specs]
     ordered: list[str] = []
-    for preferred in ("Conversion %", "Cancelled After D2 %", "D2 cum %", "Attempt D2 cum %"):
+    for preferred in ("Attempted %", "Conversion %", "Cancelled After D2 %", "D2 cum %", "Attempt D2 cum %"):
         if preferred in labels and preferred not in ordered:
             ordered.append(preferred)
     for label in labels:
@@ -1978,7 +1990,7 @@ def _pct_cell_style(val, col: str) -> str:
         return ""
     higher_better = col in (
         "Conversion %", "D0 %", "D1 cum %", "D2 cum %",
-        "Attempt D0 %", "Attempt D1 cum %", "Attempt D2 cum %",
+        "Attempt D0 %", "Attempt D1 cum %", "Attempt D2 cum %", "Attempted %",
     )
     if higher_better:
         if val >= 70:
