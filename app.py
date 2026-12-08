@@ -545,7 +545,7 @@ def parse_aggregated_csv(content: bytes) -> pd.DataFrame:
     )
     # Attempted = total - not attempted - cancelled (after D2) - cancelled_d2
     # (export has no attempt_* columns).
-    if "attempted" not in df.columns and "not_attempted" in df.columns:
+    if "attempted" not in df.columns and "total_attempted" not in df.columns and "not_attempted" in df.columns:
         excluded = df["not_attempted"]
         for c in ("cancelled", "cancelled_d2"):
             if c in df.columns:
@@ -1795,6 +1795,8 @@ _DASHBOARD_CSS = """
 
 _PICKUP_PCT_METRIC_CANDIDATES = [
     ("D0 %", ("pickup_d0_pct", "pickup_d0")),
+    ("D1 %", ("pickup_d1_pct",)),
+    ("D2 %", ("pickup_d2_pct",)),
     ("D1 cum %", ("pickup_d1_cum_pct", "pickup_d1_cum")),
     ("D2 cum %", ("pickup_d2_cum_pct", "pickup_d2_cum")),
     ("QC Failed %", ("qc_failed_pct", "pickup_qc_failed_pct", "qc_failed", "pickup_qc_failed")),
@@ -1806,8 +1808,10 @@ _PICKUP_PCT_METRIC_CANDIDATES = [
     ("Cancelled D2 %", ("cancelled_d2_pct", "cancelled_d2")),  # legacy column name
 ]
 _ATTEMPT_PCT_METRIC_CANDIDATES = [
-    ("Attempted %", ("attempted_pct", "attempted")),
+    ("Attempted %", ("total_attempted_pct", "attempted_pct", "attempted")),
     ("Attempt D0 %", ("attempt_d0_pct", "attempt_d0")),
+    ("Attempt D1 %", ("attempt_d1_pct",)),
+    ("Attempt D2 %", ("attempt_d2_pct",)),
     ("Attempt D1 cum %", ("attempt_d1_cum_pct", "attempt_d1_cum")),
     ("Attempt D2 cum %", ("attempt_d2_cum_pct", "attempt_d2_cum")),
     ("Attempt QC Failed %", ("attempt_qc_failed_pct", "attempt_qc_failed")),
@@ -1852,7 +1856,7 @@ def _kpi_metric_labels(pct_specs: list[tuple[str, str]]) -> list[str]:
     for label in labels:
         if label not in ordered:
             ordered.append(label)
-    return ordered[:5]
+    return ordered[:9]
 
 
 def _week_label_bounded(week_start, range_start, range_end) -> str:
@@ -1989,8 +1993,9 @@ def _pct_cell_style(val, col: str) -> str:
     if pd.isna(val):
         return ""
     higher_better = col in (
-        "Conversion %", "D0 %", "D1 cum %", "D2 cum %",
-        "Attempt D0 %", "Attempt D1 cum %", "Attempt D2 cum %", "Attempted %",
+        "Conversion %", "D0 %", "D1 %", "D2 %", "D1 cum %", "D2 cum %",
+        "Attempt D0 %", "Attempt D1 %", "Attempt D2 %",
+        "Attempt D1 cum %", "Attempt D2 cum %", "Attempted %",
     )
     if higher_better:
         if val >= 70:
