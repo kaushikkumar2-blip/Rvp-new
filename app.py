@@ -554,6 +554,21 @@ def parse_aggregated_csv(content: bytes) -> pd.DataFrame:
         df["attempted_pct"] = (
             df["attempted"] / df["total_shipments"].replace(0, pd.NA) * 100
         ).astype(float).round(2).fillna(0.0)
+    # Not attempted (attempt view) = 100 - attempted, so it pairs with total_attempted_pct.
+    if "total_attempted_pct" in df.columns:
+        df["unattempted_pct"] = (100 - df["total_attempted_pct"]).round(2)
+    # Not picked = not attempted + pending.
+    if "not_attempted" in df.columns and "pending" in df.columns:
+        df["not_picked"] = df["not_attempted"] + df["pending"]
+        df["not_picked_pct"] = (
+            df["not_picked"] / df["total_shipments"].replace(0, pd.NA) * 100
+        ).astype(float).round(2).fillna(0.0)
+    # Cumulative cancelled = cancelled by D2 + cancelled after D2.
+    if "cancelled" in df.columns and "cancelled_d2" in df.columns:
+        df["cancelled_cum"] = df["cancelled"] + df["cancelled_d2"]
+        df["cancelled_cum_pct"] = (
+            df["cancelled_cum"] / df["total_shipments"].replace(0, pd.NA) * 100
+        ).astype(float).round(2).fillna(0.0)
     return df
 
 
@@ -1800,12 +1815,12 @@ _PICKUP_PCT_METRIC_CANDIDATES = [
     ("D1 cum %", ("pickup_d1_cum_pct", "pickup_d1_cum")),
     ("D2 cum %", ("pickup_d2_cum_pct", "pickup_d2_cum")),
     ("QC Failed %", ("qc_failed_pct", "pickup_qc_failed_pct", "qc_failed", "pickup_qc_failed")),
-    ("Not Attempted %", ("not_attempted_pct", "pickup_not_attempted_pct", "not_attempted", "pickup_not_attempted")),
-    ("Pending %", ("pending_pct", "pickup_pending_pct", "pending", "pickup_pending")),
+    ("Not Picked %", ("not_picked_pct", "not_picked")),  # not attempted + pending
     ("Conversion %", ("converted_pct", "converted", "pickup_d4plus_cum_pct", "pickup_d4plus_cum")),
     ("Cancelled After D2 %", ("cancelled_pct", "cancelled_after_d2")),
     ("Cancelled D2 cum %", ("cancelled_d2_cum_pct", "cancelled_d2_cum")),
     ("Cancelled D2 %", ("cancelled_d2_pct", "cancelled_d2")),  # legacy column name
+    ("Cancelled Cum %", ("cancelled_cum_pct", "cancelled_cum")),
 ]
 _ATTEMPT_PCT_METRIC_CANDIDATES = [
     ("Attempted %", ("total_attempted_pct", "attempted_pct", "attempted")),
@@ -1815,10 +1830,11 @@ _ATTEMPT_PCT_METRIC_CANDIDATES = [
     ("Attempt D1 cum %", ("attempt_d1_cum_pct", "attempt_d1_cum")),
     ("Attempt D2 cum %", ("attempt_d2_cum_pct", "attempt_d2_cum")),
     ("Attempt QC Failed %", ("attempt_qc_failed_pct", "attempt_qc_failed")),
-    ("Attempt Not Attempted %", ("attempt_not_attempted_pct", "attempt_not_attempted", "not_attempted_pct", "not_attempted")),
+    ("Attempt Not Attempted %", ("unattempted_pct", "attempt_not_attempted_pct", "attempt_not_attempted", "not_attempted_pct", "not_attempted")),
     ("Cancelled After D2 %", ("attempt_cancelled_pct", "attempt_cancelled", "cancelled_pct", "cancelled_after_d2")),
     ("Cancelled D2 cum %", ("cancelled_d2_cum_pct", "cancelled_d2_cum")),
     ("Cancelled D2 %", ("cancelled_d2_pct", "cancelled_d2")),  # legacy column name
+    ("Cancelled Cum %", ("cancelled_cum_pct", "cancelled_cum")),
 ]
 
 
@@ -1850,13 +1866,13 @@ def _kpi_metric_labels(pct_specs: list[tuple[str, str]]) -> list[str]:
     """Keep Conversion + Cancelled visible even when other outcome buckets exist."""
     labels = [label for label, _ in pct_specs]
     ordered: list[str] = []
-    for preferred in ("Attempted %", "Conversion %", "Cancelled After D2 %", "D2 cum %", "Attempt D2 cum %"):
+    for preferred in ("Cancelled Cum %", "Attempted %", "Conversion %", "Cancelled After D2 %", "D2 cum %", "Attempt D2 cum %"):
         if preferred in labels and preferred not in ordered:
             ordered.append(preferred)
     for label in labels:
         if label not in ordered:
             ordered.append(label)
-    return ordered[:9]
+    return ordered[:12]
 
 
 def _week_label_bounded(week_start, range_start, range_end) -> str:
@@ -1935,6 +1951,46 @@ def _order_metric_labels(labels: list[str]) -> list[str]:
         len(remaining) - 1,
     )
     return remaining[: d2_index + 1] + cancelled + remaining[d2_index + 1 :]
+
+
+_OVERALL = "Overall"
+_TABLE_HIDDEN_LABELS = {"Cancelled After D2 %", "Cancelled D2 %", "Cancelled D2 cum %"}
+
+
+def _d_labels(metric_family: str) -> tuple[str, str, str, str, str]:
+    p = "Attempt " if metric_family == "attempt" else ""
+    return f"{p}D0 %", f"{p}D1 %", f"{p}D2 %", f"{p}D1 cum %", f"{p}D2 cum %"
+
+
+def _cum_labels(labels: list[str], metric_family: str) -> list[str]:
+    """D1 -> D1 cum, D2 -> D2 cum (replacing any existing cum column)."""
+    _, d1, d2, d1c, d2c = _d_labels(metric_family)
+    out: list[str] = []
+    for l in labels:
+        l = d1c if l == d1 else d2c if l == d2 else l
+        if l not in out:
+            out.append(l)
+    return out
+
+
+def _apply_cumulative(obj, metric_family: str):
+    """Turn D0/D1/D2 shares into running totals (D1 = D0+D1, D2 = D0+D1+D2)."""
+    d0, d1, d2, d1c, d2c = _d_labels(metric_family)
+    if not all(k in obj for k in (d0, d1, d2)):
+        return obj
+    c1 = (obj[d0] + obj[d1]).round(2)
+    c2 = (obj[d0] + obj[d1] + obj[d2]).round(2)
+    if isinstance(obj, dict):
+        obj = {k: v for k, v in obj.items() if k not in (d1, d2)}
+    else:
+        obj = obj.drop(columns=[d1, d2])
+    obj[d1c], obj[d2c] = c1, c2
+    return obj
+
+
+def _table_cols(labels: list[str], lead: list[str]) -> list[str]:
+    ordered = _order_metric_labels([l for l in labels if l not in _TABLE_HIDDEN_LABELS])
+    return lead + ordered
 
 
 def _build_seller_summary(
@@ -2020,28 +2076,46 @@ def _style_report_table(df: pd.DataFrame, pct_cols: list[str]):
     return df.style.format(fmt, na_rep="-").apply(_row_style, axis=1)
 
 
-def _render_kpi_cards(totals: dict, pct_specs: list[tuple[str, str]]) -> None:
-    cards = [("Total Volume", f"{totals.get('Volume', 0):,}", "Shipments in range", "#4a90d9")]
+_SUM_TO_100 = {
+    "pickup": {"Conversion %", "Cancelled After D2 %", "Cancelled D2 %",
+               "QC Failed %", "Not Picked %"},
+    "attempt": {"Attempted %", "Attempt Not Attempted %"},
+}
+
+
+def _render_kpi_cards(totals: dict, pct_specs: list[tuple[str, str]], metric_family: str = "pickup") -> None:
+    """Row 1: volume + tiles that add up to 100%. Row 2: breakdowns / subtotals."""
+    outcome_set = _SUM_TO_100.get(metric_family, set())
+    row1 = [("Total Volume", f"{totals.get('Volume', 0):,}", "Shipments in range", "#4a90d9")]
+    row2 = []
     for label in _kpi_metric_labels(pct_specs):
         val = totals.get(label, 0)
-        if label == "Conversion %":
+        if label == "Conversion %" or label == "Attempted %":
             border = "#28a745"
         elif label == "Cancelled After D2 %":
             border = "#dc3545"
-        elif "Failed" in label or "Not Attempted" in label or label == "Pending %":
+        elif "Failed" in label or "Not Attempted" in label or label in ("Pending %", "Not Picked %"):
             border = "#dc3545"
         else:
             border = "#f0ad4e"
-        cards.append((label, f"{val:.2f}%", "Across selected range", border))
+        card = (label, f"{val:.2f}%", "Across selected range", border)
+        (row1 if label in outcome_set else row2).append(card)
 
-    html = '<div class="kpi-row">'
-    for title, val, sub, color in cards:
-        html += (
-            f'<div class="kpi-card" style="border-top-color:{color}">'
-            f'<h4>{title}</h4><div class="val">{val}</div><p class="sub">{sub}</p></div>'
-        )
-    html += "</div>"
-    st.markdown(html, unsafe_allow_html=True)
+    def _row(cards, caption):
+        if not cards:
+            return ""
+        html = f'<div class="legend-box" style="margin-bottom:.25rem">{caption}</div><div class="kpi-row">'
+        for title, val, sub, color in cards:
+            html += (
+                f'<div class="kpi-card" style="border-top-color:{color}">'
+                f'<h4>{title}</h4><div class="val">{val}</div><p class="sub">{sub}</p></div>'
+            )
+        return html + "</div>"
+
+    st.markdown(
+        _row(row1, "Outcomes (add up to 100%)") + _row(row2, "Breakdowns &amp; subtotals (part of the outcomes above)"),
+        unsafe_allow_html=True,
+    )
 
 
 def _date_range_inputs(df: pd.DataFrame, key_prefix: str) -> Optional[tuple[object, object]]:
@@ -2083,6 +2157,10 @@ def render_seller_summary_page(metric_family: str) -> None:
     title = "Seller-wise Pickup Performance" if is_pickup else "Seller-wise Attempt Performance"
     st.title(title)
     st.caption("Summarised seller view for the selected date range.")
+    cumulative = st.radio(
+        "D0 / D1 / D2 numbers", ("Daily", "Cumulative"),
+        horizontal=True, key=f"cum_summary_{metric_family}",
+    ) == "Cumulative"
 
     df, source = _load_simple_table_data()
     if df is None:
@@ -2101,6 +2179,10 @@ def render_seller_summary_page(metric_family: str) -> None:
 
     sum_cols, pct_specs = _metric_config(metric_family, df)
     summary = _build_seller_summary(view, sum_cols, pct_specs)
+    labels = [label for label, _ in pct_specs]
+    if cumulative and not summary.empty:
+        summary = _apply_cumulative(summary, metric_family)
+        labels = _cum_labels(labels, metric_family)
     if summary.empty:
         st.warning("No rows to display.")
         return
@@ -2115,7 +2197,9 @@ def render_seller_summary_page(metric_family: str) -> None:
     for label, col in pct_specs:
         num = _view_metric_numerator(view, label, col)
         totals[label] = round(num / vol * 100, 2) if vol else 0.0
-    _render_kpi_cards(totals, pct_specs)
+    if cumulative:
+        totals = _apply_cumulative(totals, metric_family)
+    _render_kpi_cards(totals, [(l, "") for l in labels], metric_family)
 
     st.markdown(
         '<div class="legend-box">'
@@ -2131,8 +2215,11 @@ def render_seller_summary_page(metric_family: str) -> None:
     if search.strip():
         display = summary[summary["Seller"].str.contains(search.strip(), case=False, na=False)]
 
-    pct_cols = [label for label, _ in pct_specs]
-    st.dataframe(_style_report_table(display, pct_cols), use_container_width=True, hide_index=True)
+    cols = _table_cols(labels, ["Seller", "Volume"])
+    st.dataframe(
+        _style_report_table(display[cols], cols[2:]),
+        use_container_width=True, hide_index=True,
+    )
 
 
 def render_period_detail_page(metric_family: str) -> None:
@@ -2148,6 +2235,10 @@ def render_period_detail_page(metric_family: str) -> None:
         "Select a date range and one or more sellers. "
         "Weekly and monthly labels include the actual date span when the period is partial."
     )
+    cumulative = st.radio(
+        "D0 / D1 / D2 numbers", ("Daily", "Cumulative"),
+        horizontal=True, key=f"cum_detail_{metric_family}",
+    ) == "Cumulative"
 
     df, source = _load_simple_table_data()
     if df is None:
@@ -2173,8 +2264,8 @@ def render_period_detail_page(metric_family: str) -> None:
     all_sellers = sorted(df["seller_type"].dropna().astype(str).unique().tolist())
     with c3:
         sellers = st.multiselect(
-            "Select sellers",
-            options=all_sellers,
+            "Select sellers (Overall = all sellers combined)",
+            options=[_OVERALL] + all_sellers,
             default=st.session_state.get(f"detail_sellers_{key}", []),
             placeholder="Choose one or more sellers...",
             key=f"detail_sellers_pick_{key}",
@@ -2192,23 +2283,29 @@ def render_period_detail_page(metric_family: str) -> None:
         st.info("Select at least one seller above to load the report.")
         return
 
-    view = df[
-        (df["RequestDate"] >= start)
-        & (df["RequestDate"] <= end)
-        & (df["seller_type"].isin(sellers))
-    ]
+    in_range = df[(df["RequestDate"] >= start) & (df["RequestDate"] <= end)]
+    view = in_range[in_range["seller_type"].isin(sellers)]
+    if _OVERALL in sellers:
+        view = pd.concat([view, in_range.assign(seller_type=_OVERALL)], ignore_index=True)
     if view.empty:
         st.warning("No rows match the selected filters.")
         return
 
     sum_cols, pct_specs = _metric_config(metric_family, df)
     detail = _build_period_detail(view, start, end, sum_cols, pct_specs, granularity)
-    pct_cols = [label for label, _ in pct_specs]
+    labels = [label for label, _ in pct_specs]
+    if cumulative and not detail.empty:
+        detail = _apply_cumulative(detail, metric_family)
+        labels = _cum_labels(labels, metric_family)
+    cols = _table_cols(labels, ["Period", "Seller", "Volume"])
     st.caption(
         f"{len(detail)} rows · {granularity.lower()} · "
         f"{format_date(start)} to {format_date(end)} · `{source}`"
     )
-    st.dataframe(_style_report_table(detail, pct_cols), use_container_width=True, hide_index=True)
+    st.dataframe(
+        _style_report_table(detail[cols], cols[3:]),
+        use_container_width=True, hide_index=True,
+    )
 
 
 def _available_weeks(df: pd.DataFrame) -> list[tuple[object, str]]:
